@@ -101,17 +101,20 @@ def load_datasets(folder="data", uploaded_files=None):
         if original_rows == 0:
             continue
 
-        df = raw.dropna().drop_duplicates()
+        # Drop 100% empty columns (e.g., stray Excel columns) before dropping missing rows
+        df = raw.dropna(axis=1, how="all")
+        df = df.dropna().drop_duplicates()
         cleaned_rows = len(df)
         retention_rate = cleaned_rows / original_rows if original_rows else 0
+
+        # Validate minimum rows & columns BEFORE running LabelEncoder
+        if df.shape[0] < 10 or df.shape[1] < 2:
+            continue
 
         le = LabelEncoder()
         for col in df.columns:
             if not pd.api.types.is_numeric_dtype(df[col]):
                 df[col] = le.fit_transform(df[col].astype(str))
-
-        if df.shape[0] < 10 or df.shape[1] < 2:
-            continue
 
         X, y = df.iloc[:, :-1], df.iloc[:, -1]
         if y.nunique() >= 2:
@@ -193,7 +196,6 @@ def hfr_madm_logic(datasets, weights, n_bootstrap=8, seed=42):
 # =========================================================
 # 4. MODEL TRAINING (added 5-fold cross-validation)
 # =========================================================
-
 def train_model(X, y):
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
@@ -392,7 +394,7 @@ with tab3:
             for i, col in enumerate(feature_names):
                 with cols[i % 2]:
                     inputs.append(
-                        st.number_input(col, value=float(raw_df[col].median()), min_value=0.0)
+                        st.number_input(col, value=float(raw_df[col].median()))
                     )
             submit = st.form_submit_button("Generate Individual Prediction", use_container_width=True)
 
