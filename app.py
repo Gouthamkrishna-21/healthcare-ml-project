@@ -35,7 +35,9 @@ st.markdown("""
     background-image: linear-gradient(180deg, #002b5b 0%, #004e92 100%) !important;
     background-color: #002b5b !important;
 }
-[data-testid="stSidebar"] label, .sidebar-title {
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] p,
+.sidebar-title {
     color: white !important;
     font-weight: 700 !important;
 }
@@ -72,12 +74,12 @@ div[data-testid="stMetric"] {
 
 
 # =========================================================
-# 2. DATA LOADING (now records how much data survived cleaning)
+# 2. DATA LOADING (drops ID columns & preserves raw features for UI)
 # =========================================================
 def load_datasets(folder="data", uploaded_files=None):
-    """Loads CSVs from a local folder and/or user-uploaded files.
-    Tracks retention_rate = rows kept after cleaning / original rows,
-    which becomes the real (non-hardcoded) 'reliability' criterion below.
+    """Loads CSVs, tracks retention rate, drops ID-like columns,
+    and prepares both One-Hot Encoded features for training and raw
+    features for human-readable UI inputs.
     """
     datasets = {}
     sources = []
@@ -101,35 +103,52 @@ def load_datasets(folder="data", uploaded_files=None):
         if original_rows == 0:
             continue
 
-        # Drop 100% empty columns (e.g., stray Excel columns) before dropping missing rows
+        # Drop 100% empty columns and all ID-like columns
         df = raw.dropna(axis=1, how="all")
+        id_cols = [
+            c for c in df.columns
+            if c.strip().lower() in {"id", "patient_id", "index", "sl_no", "sno"}
+            or c.strip().lower().endswith("_id")
+            or c.lower().startswith("unnamed")
+        ]
+        df = df.drop(columns=id_cols, errors="ignore")
+
         df = df.dropna().drop_duplicates()
         cleaned_rows = len(df)
         retention_rate = cleaned_rows / original_rows if original_rows else 0
 
-        # Validate minimum rows & columns BEFORE running LabelEncoder
         if df.shape[0] < 10 or df.shape[1] < 2:
             continue
 
-        le = LabelEncoder()
-        for col in df.columns:
-            if not pd.api.types.is_numeric_dtype(df[col]):
-                df[col] = le.fit_transform(df[col].astype(str))
+        X_raw = df.iloc[:, :-1].copy()
+        y_raw = df.iloc[:, -1].copy()
 
-        X, y = df.iloc[:, :-1], df.iloc[:, -1]
-        if y.nunique() >= 2:
-            datasets[name] = {"X": X, "y": y, "df": df, "retention": retention_rate}
+        # Encode target with LabelEncoder
+        if not pd.api.types.is_numeric_dtype(y_raw):
+            y = pd.Series(LabelEncoder().fit_transform(y_raw.astype(str)), index=y_raw.index)
+        else:
+            y = y_raw
+
+        if y.nunique() < 2:
+            continue
+
+        # One-Hot Encode categorical features for Logistic Regression
+        X_encoded = pd.get_dummies(X_raw, drop_first=True, dtype=float)
+
+        datasets[name] = {
+            "X": X_encoded,
+            "y": y,
+            "X_raw": X_raw,
+            "retention": retention_rate
+        }
 
     return datasets
 
 
 # =========================================================
-# 3. HFR-MADM RANKING (every criterion is now actually computed)
+# 3. HFR-MADM RANKING
 # =========================================================
 def normalized_entropy_balance(y):
-    """Class balance as normalized entropy: 1.0 = perfectly balanced,
-    0.0 = single-class. Works for binary AND multi-class targets
-    (the old version only checked the majority class share)."""
     counts = y.value_counts(normalize=True).values
     k = len(counts)
     if k <= 1:
@@ -139,17 +158,6 @@ def normalized_entropy_balance(y):
 
 
 def hfr_madm_logic(datasets, weights, n_bootstrap=8, seed=42):
-    """
-    Weighted multi-attribute ranking across 4 criteria: size, class balance,
-    feature richness, and reliability (data retained after cleaning).
-
-    The 'hesitant fuzzy' element: each of the resampling-sensitive criteria
-    (size, balance, features) is recomputed across n_bootstrap resamples of
-    each dataset, producing a genuine spread of possible values rather than
-    a fixed number. The final score is the weighted mean MINUS a weighted
-    uncertainty penalty, so a dataset whose quality signal is volatile across
-    resamples ranks lower than an equally-scored but more stable dataset.
-    """
     rng = np.random.default_rng(seed)
     results = []
 
@@ -169,7 +177,7 @@ def hfr_madm_logic(datasets, weights, n_bootstrap=8, seed=42):
             "size": (np.mean(size_samples), np.std(size_samples)),
             "balance": (np.mean(balance_samples), np.std(balance_samples)),
             "features": (np.mean(feat_samples), np.std(feat_samples)),
-            "reliability": (retention, 0.0),  # fixed property of the dataset, not resampled
+            "reliability": (retention, 0.0),
         }
 
         agg_mean, agg_uncertainty = 0.0, 0.0
@@ -194,7 +202,7 @@ def hfr_madm_logic(datasets, weights, n_bootstrap=8, seed=42):
 
 
 # =========================================================
-# 4. MODEL TRAINING (added 5-fold cross-validation)
+# 4. MODEL TRAINING
 # =========================================================
 def train_model(X, y):
     X_train, X_test, y_train, y_test = train_test_split(
@@ -222,7 +230,7 @@ def train_model(X, y):
 
 
 # =========================================================
-# 5. SIDEBAR: dataset source, upload, weight sliders
+# 5. SIDEBAR
 # =========================================================
 st.sidebar.markdown(
     """
@@ -283,7 +291,10 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-X_sel, y_sel, raw_df = all_data[dataset_choice]["X"], all_data[dataset_choice]["y"], all_data[dataset_choice]["df"]
+X_sel = all_data[dataset_choice]["X"]
+y_sel = all_data[dataset_choice]["y"]
+X_raw_sel = all_data[dataset_choice]["X_raw"]
+
 model, acc, cv_scores, cm, report, scaler, feature_names = train_model(X_sel, y_sel)
 
 tab1, tab2, tab3 = st.tabs(
@@ -298,12 +309,10 @@ with tab1:
             "richness, and reliability (share of rows that survived cleaning — "
             "a proxy for original data quality). Size, balance, and feature "
             "scores are recomputed across several bootstrap resamples of each "
-            "dataset, so each carries a *range* of plausible values rather than "
+            "dataset, so each carries a range of plausible values rather than "
             "a single fixed number. The final score is the weighted average of "
             "these criteria, minus a penalty for how much that value swings "
-            "across resamples — a dataset with a volatile signal ranks below "
-            "an equally-scored but more stable one. Adjust the weights in the "
-            "sidebar to see how the ranking responds."
+            "across resamples."
         )
 
     st.markdown("### *HFR-MADM Quality Ranking*")
@@ -390,25 +399,36 @@ with tab3:
     with form_col:
         with st.form("clinical_form"):
             cols = st.columns(2)
-            inputs = []
-            for i, col in enumerate(feature_names):
+            raw_inputs = {}
+            for i, col in enumerate(X_raw_sel.columns):
                 with cols[i % 2]:
-                    inputs.append(
-                        st.number_input(col, value=float(raw_df[col].median()))
-                    )
+                    if not pd.api.types.is_numeric_dtype(X_raw_sel[col]):
+                        options = sorted(X_raw_sel[col].dropna().unique().tolist())
+                        raw_inputs[col] = st.selectbox(col, options)
+                    else:
+                        raw_inputs[col] = st.number_input(
+                            col, value=float(X_raw_sel[col].median())
+                        )
             submit = st.form_submit_button("Generate Individual Prediction", use_container_width=True)
 
     if submit:
         st.divider()
-        input_scaled = scaler.transform(np.array(inputs).reshape(1, -1))
-        res = model.predict(input_scaled)[0]
-        prob = model.predict_proba(input_scaled).max()
+        # One-hot encode single patient row and align columns to training features
+        input_df = pd.DataFrame([raw_inputs])
+        input_encoded = pd.get_dummies(input_df, drop_first=True, dtype=float)
+        input_aligned = input_encoded.reindex(columns=feature_names, fill_value=0.0)
 
+        input_scaled = scaler.transform(input_aligned)
         minority_class = y_sel.value_counts().idxmin()
+        minority_idx = list(model.classes_).index(minority_class)
+        risk_prob = model.predict_proba(input_scaled)[0][minority_idx]
 
-        if res == minority_class:
-            st.error(f"### ⚠️ INDIVIDUAL DIAGNOSIS: HIGH RISK\nPersonalized Confidence: {prob:.2%}")
-            st.warning("**Recommendation:** Clinical intervention and further diagnostic testing recommended.")
+        if risk_prob >= 0.60:
+            st.error(f"### ⚠️ HIGH RISK ({risk_prob:.1%} Risk Probability)")
+            st.warning("**Recommendation:** Immediate clinical review and diagnostic follow-up recommended.")
+        elif risk_prob >= 0.30:
+            st.warning(f"### 🟠 MODERATE RISK ({risk_prob:.1%} Risk Probability)")
+            st.info("**Recommendation:** Preventive monitoring and lifestyle/clinical consultation advised.")
         else:
-            st.success(f"### ✅ INDIVIDUAL DIAGNOSIS: LOW RISK\nPersonalized Confidence: {prob:.2%}")
+            st.success(f"### ✅ LOW RISK ({risk_prob:.1%} Risk Probability)")
             st.toast("Analysis Complete: Low Risk Detected", icon='✅')
